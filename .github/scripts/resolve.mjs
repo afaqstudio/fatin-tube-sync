@@ -26,7 +26,22 @@ async function note(v) { try { await post(SITE + '/api/tube/note', {v: String(v)
 
 function trimInfo(j, base) {
   const fmts = ((j.adaptiveFormats || j.formats || []).filter((f) => f && typeof f.url === 'string' && /^https:\/\//i.test(f.url)))
-    .map((f) => ({itag: f.itag, mimeType: f.mimeType || f.type || '', width: f.width || 0, height: f.height || 0, fps: f.fps || 0, bitrate: f.bitrate || 0, contentLength: f.contentLength || f.clen || 0, url: f.url}));
+    .map((f) => {
+      const parts = String(f.size || '').split('x');
+      const mm = String(f.mimeType || f.type || '');
+      const mime = /video/.test(mm) ? 'video/mp4' : /audio/.test(mm) ? 'audio/mp4' : mm;
+      return {
+        itag: f.itag,
+        mimeType: mime,
+        codecs: mm,
+        width: Number(f.width) || parseInt(parts[0], 10) || 0,
+        height: Number(f.height) || parseInt(parts[1], 10) || parseInt(f.resolution, 10) || 0,
+        fps: Number(f.fps) || 0,
+        bitrate: Number(f.bitrate) || 0,
+        contentLength: Number(f.contentLength || f.clen) || 0,
+        url: f.url
+      };
+    });
   if (!fmts.length) return null;
   const vd = j.videoDetails || {};
   return {base, title: vd.title || j.title, author: vd.author || j.author, lengthSeconds: Number(vd.lengthSeconds || j.lengthSeconds) || 0, genre: vd.genre || j.genre || '', liveNow: !!(vd.isLiveContent && vd.isLive) || !!j.liveNow, adaptiveFormats: fmts};
@@ -65,6 +80,7 @@ function viaYtDlp(vid) {
         const mapped = fmts.map((f) => ({
           itag: String(f.format_id || ''),
           mimeType: (f.vcodec && f.vcodec !== 'none') ? 'video/mp4' : 'audio/mp4',
+          codecs: String(f.vcodec || ''),
           width: f.width || 0, height: f.height || 0, fps: f.fps || 0,
           bitrate: Math.round((Number(f.tbr || f.abr || f.vbr) || 0) * 1000),
           contentLength: Number(f.filesize || f.filesize_approx) || 0,
@@ -80,11 +96,12 @@ function viaYtDlp(vid) {
 function pickFormats(info) {
   const fmts = info.adaptiveFormats || [];
   const size = (f) => Number(f.contentLength) || 0;
-  const vids = fmts.filter((f) => /video\/mp4/.test(f.mimeType) && f.url);
-  const small = vids.filter((f) => f.height > 0 && f.height <= 480).sort((a, b) => b.height - a.height || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-  let v = small.find((f) => !size(f) || size(f) <= MAX_BYTES) || null;
+  const avc = (f) => /avc1/i.test(String(f.codecs || f.mimeType || '')) ? 1 : 0;
+  const vids = fmts.filter((f) => /video\/mp4/.test(f.mimeType) && f.url && f.height > 0);
+  const small = vids.filter((f) => f.height <= 480 && (!size(f) || size(f) <= MAX_BYTES)).sort((a, b) => b.height - a.height || avc(b) - avc(a) || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+  let v = small[0] || null;
   if (!v) {
-    const any = vids.filter((f) => !size(f) || size(f) <= MAX_BYTES).sort((a, b) => (a.height || 9999) - (b.height || 9999) || (a.bitrate || 0) - (b.bitrate || 0));
+    const any = vids.filter((f) => !size(f) || size(f) <= MAX_BYTES).sort((a, b) => (a.height || 9999) - (b.height || 9999) || avc(b) - avc(a) || (a.bitrate || 0) - (b.bitrate || 0));
     v = any[0] || null;
   }
   const auds = fmts.filter((f) => /audio\/mp4/.test(f.mimeType) && f.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -218,7 +235,7 @@ async function handleJob(job) {
 }
 
 async function processBatch() {
-  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=6');
+  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=7');
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
   if (!jobs.length) return 'none';
