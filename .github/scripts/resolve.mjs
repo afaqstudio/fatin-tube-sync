@@ -7,10 +7,14 @@ import { execFile } from 'node:child_process';
 const SITE = 'https://joaba-offline-tools-26766f.freebuff.site';
 const MAX_JOBS = Number(process.env.MAX_JOBS || 2);
 const LOOP_MIN = Number(process.env.TUBE_LOOP_MINUTES || 330);
-const MAX_BYTES = 400 * 1024 * 1024;
+const MAX_BYTES = 900 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 260 * 1024 * 1024;
 const PART = 40 * 1024 * 1024;
+const GATE = '8';
+const INV_BASE = 'https://yt.chocolatemoo53.com';
 const UA_IOS = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 const UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const UA_SHORT = 'Mozilla/5.0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function post(url, body, ms) {
@@ -24,39 +28,76 @@ async function post(url, body, ms) {
 }
 async function note(v) { try { await post(SITE + '/api/tube/note', {v: String(v).slice(0, 900)}, 15000); } catch (e) {} }
 
+const HEIGHTS = {'160':144,'133':240,'134':360,'135':480,'136':720,'137':1080,'264':1440,'298':720,'299':1080,'394':144,'395':240,'396':360,'397':480,'398':720,'399':1080};
+
 function trimInfo(j, base) {
-  const fmts = ((j.adaptiveFormats || j.formats || []).filter((f) => f && typeof f.url === 'string' && /^https:\/\//i.test(f.url)))
-    .map((f) => {
-      const parts = String(f.size || '').split('x');
-      const mm = String(f.mimeType || f.type || '');
-      const mime = /video/.test(mm) ? 'video/mp4' : /audio/.test(mm) ? 'audio/mp4' : mm;
-      return {
-        itag: f.itag,
-        mimeType: mime,
-        codecs: mm,
-        width: Number(f.width) || parseInt(parts[0], 10) || 0,
-        height: Number(f.height) || parseInt(parts[1], 10) || parseInt(f.resolution, 10) || 0,
-        fps: Number(f.fps) || 0,
-        bitrate: Number(f.bitrate) || 0,
-        contentLength: Number(f.contentLength || f.clen) || 0,
-        url: f.url
-      };
+  const list = j && (j.adaptiveFormats || j.formats) || [];
+  const fmts = [];
+  for (const f of list) {
+    if (!f || typeof f.url !== 'string' || !/^https:\/\//i.test(f.url)) continue;
+    const raw = String(f.mimeType || f.type || '');
+    const mime = raw.split(';')[0].trim().toLowerCase();
+    if (!/^(video|audio)\/mp4$/i.test(mime)) continue;
+    const parts = String(f.size || '').split('x');
+    const itag = String(f.itag || '');
+    const height = Number(f.height) || parseInt(parts[1], 10) || parseInt(String(f.resolution || f.qualityLabel || ''), 10) || HEIGHTS[itag] || 0;
+    const width = Number(f.width) || parseInt(parts[0], 10) || 0;
+    fmts.push({
+      itag,
+      mimeType: mime,
+      codecs: raw,
+      width,
+      height,
+      fps: Number(f.fps) || 0,
+      bitrate: Number(f.bitrate) || 0,
+      contentLength: Number(f.contentLength || f.clen) || 0,
+      url: f.url
     });
+  }
   if (!fmts.length) return null;
   const vd = j.videoDetails || {};
-  return {base, title: vd.title || j.title, author: vd.author || j.author, lengthSeconds: Number(vd.lengthSeconds || j.lengthSeconds) || 0, genre: vd.genre || j.genre || '', liveNow: !!(vd.isLiveContent && vd.isLive) || !!j.liveNow, adaptiveFormats: fmts};
+  return {
+    base,
+    title: vd.title || j.title,
+    author: vd.author || j.author,
+    lengthSeconds: Number(vd.lengthSeconds || j.lengthSeconds) || 0,
+    genre: vd.genre || j.genre || '',
+    liveNow: !!(vd.isLiveContent && vd.isLive) || !!j.liveNow,
+    adaptiveFormats: fmts
+  };
 }
-async function viaInvidious(vid) {
+
+async function fetchInvidious(vid, ua) {
   try {
-    const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 20000);
+    const ctrl = new AbortController();
+    const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 30000);
     try {
-      const r = await fetch('https://yt.chocolatemoo53.com/api/v1/videos/' + encodeURIComponent(vid), {headers: {'User-Agent': 'Mozilla/5.0'}, signal: ctrl.signal});
+      const r = await fetch(INV_BASE + '/api/v1/videos/' + encodeURIComponent(vid), {
+        headers: {'User-Agent': ua, 'Accept': 'application/json, text/plain, */*', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': INV_BASE + '/'},
+        signal: ctrl.signal
+      });
       if (!r.ok) return {info: null, why: 'inv:' + r.status};
       const j = await r.json();
-      return {info: trimInfo(j, 'https://yt.chocolatemoo53.com'), why: 'inv:noformats'};
+      const info = trimInfo(j, INV_BASE);
+      return {info, why: info ? 'inv:ok' : 'inv:noformats'};
     } finally { clearTimeout(tm); }
-  } catch (e) { return {info: null, why: 'inv:err ' + String((e && e.message) || e).slice(0, 40)}; }
+  } catch (e) {
+    return {info: null, why: 'inv:err ' + String((e && e.message) || e).slice(0, 50)};
+  }
 }
+
+async function viaInvidious(vid) {
+  let last = {info: null, why: 'inv:fail'};
+  const uas = [UA_WEB, UA_SHORT, UA_WEB];
+  for (let i = 0; i < uas.length; i++) {
+    const r = await fetchInvidious(vid, uas[i]);
+    if (r.info) return r;
+    last = r;
+    if (i + 1 < uas.length) await sleep(2500 * (i + 1));
+  }
+  return last;
+}
+
 async function viaInnerTube(vid) {
   try {
     const ctx = {clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82', hl: 'en', gl: 'US', userAgent: UA_IOS};
@@ -70,6 +111,7 @@ async function viaInnerTube(vid) {
     } finally { clearTimeout(tm); }
   } catch (e) { return {info: null, why: 'yt:err ' + String((e && e.message) || e).slice(0, 40)}; }
 }
+
 function viaYtDlp(vid) {
   return new Promise((resolve) => {
     execFile('yt-dlp', ['-J', '--no-warnings', '--no-playlist', '--socket-timeout', '20', vid], {timeout: 70000, maxBuffer: 64 * 1024 * 1024}, (err, stdout, stderr) => {
@@ -96,44 +138,64 @@ function viaYtDlp(vid) {
 function pickFormats(info) {
   const fmts = info.adaptiveFormats || [];
   const size = (f) => Number(f.contentLength) || 0;
-  const avc = (f) => /avc1/i.test(String(f.codecs || f.mimeType || '')) ? 1 : 0;
-  const vids = fmts.filter((f) => /video\/mp4/.test(f.mimeType) && f.url && f.height > 0);
-  const small = vids.filter((f) => f.height <= 480 && (!size(f) || size(f) <= MAX_BYTES)).sort((a, b) => b.height - a.height || avc(b) - avc(a) || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+  const avc = (f) => /avc1/i.test(String(f.codecs || '')) ? 1 : 0;
+  const vids = fmts.filter((f) => /^video\/mp4$/i.test(f.mimeType || '') && f.url && f.height > 0 && (!size(f) || size(f) <= MAX_BYTES));
+  const small = vids.filter((f) => f.height <= 480).sort((a, b) => (b.height - a.height) || (avc(b) - avc(a)) || ((b.fps || 0) - (a.fps || 0)) || ((b.bitrate || 0) - (a.bitrate || 0)));
   let v = small[0] || null;
   if (!v) {
-    const any = vids.filter((f) => !size(f) || size(f) <= MAX_BYTES).sort((a, b) => (a.height || 9999) - (b.height || 9999) || avc(b) - avc(a) || (a.bitrate || 0) - (b.bitrate || 0));
-    v = any[0] || null;
+    v = vids.slice().sort((a, b) => (a.height - b.height) || (avc(b) - avc(a)) || ((a.bitrate || 0) - (b.bitrate || 0)))[0] || null;
   }
-  const auds = fmts.filter((f) => /audio\/mp4/.test(f.mimeType) && f.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-  let a = auds.find((f) => (f.itag === '140' && (!size(f) || size(f) <= 60 * 1024 * 1024)) || !size(f) || size(f) <= 60 * 1024 * 1024) || auds[auds.length - 1] || null;
-  if (a && size(a) > 85 * 1024 * 1024) a = auds[auds.length - 1] || null;
+  const auds = fmts.filter((f) => /^audio\/mp4$/i.test(f.mimeType || '') && f.url && (!size(f) || size(f) <= MAX_AUDIO_BYTES));
+  const a140 = auds.find((f) => String(f.itag) === '140');
+  const a = a140 || auds.slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
   return {v, a};
 }
 
-async function downloadTo(url, file, capBytes) {
+async function downloadTo(url, file, capBytes, maxAttempts = 5) {
   let lastWhy = '';
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let out = null;
     try {
       const ctrl = new AbortController();
-      const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 300000);
+      const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 600000);
       try {
-        const r = await fetch(url, {headers: {'User-Agent': UA_WEB, 'Accept': '*/*'}, signal: ctrl.signal});
-        if (!r.ok) { lastWhy = 'st' + r.status; try { await r.arrayBuffer(); } catch (e) {} continue; }
-        const out = fs.createWriteStream(file);
-        let n = 0;
-        const stream = Readable.fromWeb(r.body);
-        await new Promise((res, rej) => {
-          stream.on('data', (ch) => { n += ch.length; if (n > capBytes) { try { stream.destroy(); } catch (e) {} rej(new Error('too_big')); } });
-          stream.on('error', rej);
-          out.on('error', rej);
-          out.on('finish', res);
-          stream.pipe(out);
+        const r = await fetch(url, {
+          headers: {'User-Agent': UA_WEB, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': INV_BASE + '/'},
+          signal: ctrl.signal,
+          redirect: 'follow'
         });
-        if (n < 1000) { lastWhy = 'empty'; continue; }
-        return {ok: true, size: n, why: 'ok'};
+        if (!r.ok) {
+          lastWhy = 'st' + r.status;
+          try { if (r.body) await r.body.cancel(); } catch (e) {}
+        } else {
+          const clen = Number(r.headers.get('content-length')) || 0;
+          if (clen && clen > capBytes) {
+            lastWhy = 'toobig_' + clen;
+            try { if (r.body) await r.body.cancel(); } catch (e) {}
+            return {ok: false, size: 0, why: lastWhy};
+          }
+          out = fs.createWriteStream(file);
+          let n = 0;
+          const stream = Readable.fromWeb(r.body);
+          await new Promise((res, rej) => {
+            stream.on('data', (ch) => { n += ch.length; if (n > capBytes) { try { stream.destroy(); } catch (e) {} rej(new Error('too_big')); } });
+            stream.on('error', rej);
+            out.on('error', rej);
+            out.on('finish', res);
+            stream.pipe(out);
+          });
+          if (n < 1000) {
+            lastWhy = 'empty';
+          } else {
+            return {ok: true, size: n, why: 'ok'};
+          }
+        }
       } finally { clearTimeout(tm); }
-    } catch (e) { lastWhy = String((e && e.message) || e).slice(0, 40); }
-    await sleep(1200 * attempt);
+    } catch (e) {
+      lastWhy = String((e && e.message) || e).slice(0, 60);
+      try { if (out) out.destroy(); } catch (e) {}
+    }
+    if (attempt < maxAttempts) await sleep(3000 * attempt + Math.floor(Math.random() * 1500));
   }
   return {ok: false, size: 0, why: lastWhy || 'dl_failed'};
 }
@@ -155,7 +217,7 @@ async function uploadFile(vid, kind, file) {
         if (n <= 0) break;
         partNo++;
         let okPart = null;
-        for (let att = 1; att <= 3 && !okPart; att++) {
+        for (let att = 1; att <= 4 && !okPart; att++) {
           try {
             const ctrl = new AbortController();
             const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 180000);
@@ -165,7 +227,7 @@ async function uploadFile(vid, kind, file) {
               const pj = JSON.parse(t || '{}');
               if (r.ok && pj.ok) okPart = pj;
             } finally { clearTimeout(tm); }
-          } catch (e) { await sleep(1000 * att); }
+          } catch (e) { await sleep(1500 * att); }
         }
         if (!okPart) return {ok: false, why: 'part' + partNo};
         parts.push({part: okPart.part, etag: okPart.etag});
@@ -207,16 +269,15 @@ async function handleJob(job) {
   const picked = pickFormats(info);
   const v = picked.v, au = picked.a;
   if (!v || !au) { try { await post(SITE + '/api/tube/import', {vid, fail: 'noformats'}, 30000); } catch (e) {} await note(vid + ' noformats ' + src); return 'done'; }
-  // Try the Invidious companion proxy first (serves from its own network), then the direct link.
-  const proxyU = (f) => /^\d+$/.test(String(f.itag || '')) ? ('https://yt.chocolatemoo53.com/latest_version?id=' + vid + '&itag=' + f.itag + '&local=true') : f.url;
+  const proxyU = (f) => /^\d+$/.test(String(f.itag || '')) ? (INV_BASE + '/latest_version?id=' + encodeURIComponent(vid) + '&itag=' + f.itag + '&local=true') : f.url;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-'));
   const fv = path.join(dir, 'v.mp4'), fa = path.join(dir, 'a.m4a'), ft = path.join(dir, 't.jpg');
   try {
     let dv = await downloadTo(proxyU(v), fv, MAX_BYTES);
-    if (!dv.ok) dv = await downloadTo(v.url, fv, MAX_BYTES);
+    if (!dv.ok) dv = await downloadTo(v.url, fv, MAX_BYTES, 2);
     if (!dv.ok) { await note(vid + ' ' + src + ' dlv ' + dv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + dv.why}, 30000); } catch (e) {} return 'done'; }
-    let da = await downloadTo(proxyU(au), fa, 95 * 1024 * 1024);
-    if (!da.ok) da = await downloadTo(au.url, fa, 95 * 1024 * 1024);
+    let da = await downloadTo(proxyU(au), fa, MAX_AUDIO_BYTES);
+    if (!da.ok) da = await downloadTo(au.url, fa, MAX_AUDIO_BYTES, 2);
     if (!da.ok) { await note(vid + ' ' + src + ' dla ' + da.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + da.why}, 30000); } catch (e) {} return 'done'; }
     let tOk = false;
     try {
@@ -229,13 +290,13 @@ async function handleJob(job) {
     if (!ua.ok) { await note(vid + ' upa ' + ua.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'up_' + ua.why}, 30000); } catch (e) {} return 'done'; }
     if (tOk) { try { await uploadFile(vid, 't', ft); } catch (e) {} }
     const dn = await post(SITE + '/api/tube/done', {vid, title: info.title, duration: info.lengthSeconds, genre: info.genre}, 40000);
-    await note(vid + ' ' + src + ' ' + (v.height || '?') + 'p v' + Math.round(dv.size / 1048576) + 'MB a' + Math.round(da.size / 1048576) + 'MB done ' + dn.status + ' ' + String(dn.text || '').slice(0, 90));
+    await note(vid + ' ' + src + ' ' + (v.height || '?') + 'p/i' + (v.itag || '?') + ' v' + Math.round(dv.size / 1048576) + 'MB a' + Math.round(da.size / 1048576) + 'MB done ' + dn.status + ' ' + String(dn.text || '').slice(0, 90));
     return 'done';
   } finally { try { fs.rmSync(dir, {recursive: true, force: true}); } catch (e) {} }
 }
 
 async function processBatch() {
-  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=7');
+  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=' + GATE);
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
   if (!jobs.length) return 'none';
@@ -249,6 +310,7 @@ async function processBatch() {
   }
   return transient ? 'transient' : 'done';
 }
+
 async function main() {
   const end = Date.now() + LOOP_MIN * 60000;
   while (Date.now() < end) {
