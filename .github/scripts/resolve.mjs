@@ -215,7 +215,7 @@ async function handleJob(job) {
 }
 
 async function processBatch() {
-  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=3');
+  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=4');
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
   if (!jobs.length) return 'none';
