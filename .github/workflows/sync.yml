@@ -1,0 +1,18 @@
+name: Fatin Tube Sync
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping Fatin Tube sync endpoint
+        run: |
+          curl -sS -m 90 -o /dev/null -w 'sync status: %{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' https://joaba-offline-tools-26766f.freebuff.site/api/tube/sync
