@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { execFile } from 'node:child_process';
 
 const SITE = 'https://joaba-offline-tools-26766f.freebuff.site';
 const MAX_JOBS = Number(process.env.MAX_JOBS || 2);
@@ -32,7 +33,7 @@ function trimInfo(j, base) {
 }
 async function viaInvidious(vid) {
   try {
-    const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 25000);
+    const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 20000);
     try {
       const r = await fetch('https://yt.chocolatemoo53.com/api/v1/videos/' + encodeURIComponent(vid), {headers: {'User-Agent': 'Mozilla/5.0'}, signal: ctrl.signal});
       if (!r.ok) return {info: null, why: 'inv:' + r.status};
@@ -44,7 +45,7 @@ async function viaInvidious(vid) {
 async function viaInnerTube(vid) {
   try {
     const ctx = {clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82', hl: 'en', gl: 'US', userAgent: UA_IOS};
-    const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 20000);
+    const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 15000);
     try {
       const r = await fetch('https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', {method: 'POST', headers: {'Content-Type': 'application/json', 'User-Agent': UA_IOS}, body: JSON.stringify({context: {client: ctx}, videoId: vid, contentCheckOk: true, racyCheckOk: true}), signal: ctrl.signal});
       if (!r.ok) return {info: null, why: 'yt:' + r.status};
@@ -54,20 +55,41 @@ async function viaInnerTube(vid) {
     } finally { clearTimeout(tm); }
   } catch (e) { return {info: null, why: 'yt:err ' + String((e && e.message) || e).slice(0, 40)}; }
 }
+function viaYtDlp(vid) {
+  return new Promise((resolve) => {
+    execFile('yt-dlp', ['-J', '--no-warnings', '--no-playlist', '--socket-timeout', '20', vid], {timeout: 70000, maxBuffer: 64 * 1024 * 1024}, (err, stdout, stderr) => {
+      if (err) { resolve({info: null, why: 'dlp:err ' + String((stderr || err.message || '')).replace(/\s+/g, ' ').slice(0, 90)}); return; }
+      try {
+        const j = JSON.parse(stdout);
+        const fmts = (j.formats || []).filter((f) => f && f.url && (f.ext === 'mp4' || f.ext === 'm4a'));
+        const mapped = fmts.map((f) => ({
+          itag: String(f.format_id || ''),
+          mimeType: (f.vcodec && f.vcodec !== 'none') ? 'video/mp4' : 'audio/mp4',
+          width: f.width || 0, height: f.height || 0, fps: f.fps || 0,
+          bitrate: Math.round((Number(f.tbr || f.abr || f.vbr) || 0) * 1000),
+          contentLength: Number(f.filesize || f.filesize_approx) || 0,
+          url: f.url
+        }));
+        if (!mapped.length) { resolve({info: null, why: 'dlp:noformats'}); return; }
+        resolve({info: {base: 'https://www.youtube.com', title: j.title, author: j.uploader, lengthSeconds: Number(j.duration) || 0, genre: '', liveNow: !!j.is_live, adaptiveFormats: mapped}, why: 'dlp:ok'});
+      } catch (e) { resolve({info: null, why: 'dlp:parse'}); }
+    });
+  });
+}
 
 function pickFormats(info) {
   const fmts = info.adaptiveFormats || [];
   const size = (f) => Number(f.contentLength) || 0;
   const vids = fmts.filter((f) => /video\/mp4/.test(f.mimeType) && f.url);
-  const small = vids.filter((f) => f.height > 0 && f.height <= 480).sort((a, b) => b.height - a.height || (b.fps || 0) - (a.fps || 0) || (/avc1/.test(b.mimeType) - /avc1/.test(a.mimeType)) || (b.bitrate || 0) - (a.bitrate || 0));
+  const small = vids.filter((f) => f.height > 0 && f.height <= 480).sort((a, b) => b.height - a.height || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
   let v = small.find((f) => !size(f) || size(f) <= MAX_BYTES) || null;
   if (!v) {
     const any = vids.filter((f) => !size(f) || size(f) <= MAX_BYTES).sort((a, b) => (a.height || 9999) - (b.height || 9999) || (a.bitrate || 0) - (b.bitrate || 0));
     v = any[0] || null;
   }
   const auds = fmts.filter((f) => /audio\/mp4/.test(f.mimeType) && f.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-  let a = auds.find((f) => f.itag === 140) || auds.find((f) => f.itag === 139) || auds.find((f) => !size(f) || size(f) <= 60 * 1024 * 1024) || auds[auds.length - 1] || null;
-  if (a && size(a) > 80 * 1024 * 1024) a = auds[auds.length - 1] || null;
+  let a = auds.find((f) => (f.itag === '140' && (!size(f) || size(f) <= 60 * 1024 * 1024)) || !size(f) || size(f) <= 60 * 1024 * 1024) || auds[auds.length - 1] || null;
+  if (a && size(a) > 85 * 1024 * 1024) a = auds[auds.length - 1] || null;
   return {v, a};
 }
 
@@ -142,12 +164,25 @@ async function uploadFile(vid, kind, file) {
 
 async function handleJob(job) {
   const vid = job.vid;
+  let info = null, src = '', why = '';
   const ir = await viaInvidious(vid);
-  let info = ir.info, src = 'inv', why = ir.why;
-  if (!info) { const b = await viaInnerTube(vid); info = b.info; src = 'yt'; why = ir.why + ' ' + b.why; }
+  if (ir.info) { info = ir.info; src = 'inv'; }
   if (!info) {
-    const t = /429|LOGIN_REQUIRED|inv:err|yt:err|inv:5\d\d|yt:5\d\d/.test(why);
-    if (t) { await note(vid + ' wait ' + why); return 'transient'; }
+    const dr = await viaYtDlp(vid);
+    if (dr.info) { info = dr.info; src = 'dlp'; }
+    else {
+      const b = await viaInnerTube(vid);
+      info = b.info; src = 'yt';
+      why = ir.why + ' ' + dr.why + ' ' + b.why;
+    }
+  }
+  if (!info) {
+    const t = /429|403|LOGIN_REQUIRED|inv:err|yt:err|dlp:err|inv:5\d\d|yt:5\d\d|timeout/i.test(why);
+    if (t) {
+      try { await post(SITE + '/api/tube/import', {vid, fail: 'wait_' + why.slice(0, 40)}, 30000); } catch (e) {}
+      await note(vid + ' wait ' + why);
+      return 'transient';
+    }
     try { await post(SITE + '/api/tube/import', {vid, fail: 'resolve_failed'}, 30000); } catch (e) {}
     await note(vid + ' no-resolve ' + why);
     return 'done';
@@ -155,14 +190,14 @@ async function handleJob(job) {
   if (info.liveNow) { try { await post(SITE + '/api/tube/import', {vid, fail: 'live'}, 30000); } catch (e) {} await note(vid + ' live'); return 'done'; }
   const picked = pickFormats(info);
   const v = picked.v, au = picked.a;
-  if (!v || !au) { try { await post(SITE + '/api/tube/import', {vid, fail: 'noformats'}, 30000); } catch (e) {} await note(vid + ' noformats'); return 'done'; }
+  if (!v || !au) { try { await post(SITE + '/api/tube/import', {vid, fail: 'noformats'}, 30000); } catch (e) {} await note(vid + ' noformats ' + src); return 'done'; }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-'));
   const fv = path.join(dir, 'v.mp4'), fa = path.join(dir, 'a.m4a'), ft = path.join(dir, 't.jpg');
   try {
     const dv = await downloadTo(v.url, fv, MAX_BYTES);
-    if (!dv.ok) { await note(vid + ' ' + src + ' dlv ' + dv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + dv.why}, 30000); } catch (e) {} return 'done'; }
-    const da = await downloadTo(au.url, fa, 90 * 1024 * 1024);
-    if (!da.ok) { await note(vid + ' ' + src + ' dla ' + da.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + da.why}, 30000); } catch (e) {} return 'done'; }
+    if (!dv.ok) { await note(vid + ' ' + src + ' dlv ' + dv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + dv.why}, 30000); } catch (e) {} return dv.why === 'st403' ? 'transient' : 'done'; }
+    const da = await downloadTo(au.url, fa, 95 * 1024 * 1024);
+    if (!da.ok) { await note(vid + ' ' + src + ' dla ' + da.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + da.why}, 30000); } catch (e) {} return da.why === 'st403' ? 'transient' : 'done'; }
     let tOk = false;
     try {
       const tr = await fetch('https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg', {headers: {'User-Agent': UA_WEB}, signal: AbortSignal.timeout(15000)});
@@ -199,7 +234,7 @@ async function main() {
   while (Date.now() < end) {
     let st = 'none';
     try { st = await processBatch(); } catch (e) { console.log('batch error', String((e && e.message) || e)); }
-    if (st === 'transient') await sleep(45000);
+    if (st === 'transient') await sleep(30000);
     else if (st === 'none') await sleep(20000);
   }
 }
