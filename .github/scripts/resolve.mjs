@@ -10,6 +10,7 @@ async function post(url, body, ms) {
     return {status: r.status, ok: r.ok, text: t};
   } finally { clearTimeout(tm); }
 }
+async function note(v) { try { await post(SITE + '/api/tube/note', {v: String(v).slice(0, 850)}, 15000); } catch (e) {} }
 function trimInfo(j, base) {
   const fmts = ((j.adaptiveFormats || j.formats || []).filter((f) => f && typeof f.url === 'string' && /^https:\/\//i.test(f.url)))
     .map((f) => ({itag: f.itag, mimeType: f.mimeType || f.type || '', width: f.width || 0, height: f.height || 0, fps: f.fps || 0, bitrate: f.bitrate || 0, contentLength: f.contentLength || f.clen || 0, url: f.url}));
@@ -22,11 +23,11 @@ async function viaInvidious(vid) {
     const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 25000);
     try {
       const r = await fetch('https://yt.chocolatemoo53.com/api/v1/videos/' + encodeURIComponent(vid), {headers: {'User-Agent': 'Mozilla/5.0'}, signal: ctrl.signal});
-      if (!r.ok) return null;
+      if (!r.ok) return {info: null, why: 'inv:' + r.status};
       const j = await r.json();
-      return trimInfo(j, 'https://yt.chocolatemoo53.com');
+      return {info: trimInfo(j, 'https://yt.chocolatemoo53.com'), why: 'inv:noformats'};
     } finally { clearTimeout(tm); }
-  } catch (e) { return null; }
+  } catch (e) { return {info: null, why: 'inv:err ' + String((e && e.message) || e).slice(0, 40)}; }
 }
 async function viaInnerTube(vid) {
   try {
@@ -34,25 +35,28 @@ async function viaInnerTube(vid) {
     const ctrl = new AbortController(); const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 20000);
     try {
       const r = await fetch('https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', {method: 'POST', headers: {'Content-Type': 'application/json', 'User-Agent': UA_IOS}, body: JSON.stringify({context: {client: ctx}, videoId: vid, contentCheckOk: true, racyCheckOk: true}), signal: ctrl.signal});
-      if (!r.ok) return null;
+      if (!r.ok) return {info: null, why: 'yt:' + r.status};
       const j = await r.json();
-      if (!j.streamingData) return null;
-      return trimInfo(j.streamingData, 'https://www.youtube.com');
+      if (!j.streamingData) return {info: null, why: 'yt:' + ((j.playabilityStatus && j.playabilityStatus.status) || 'noformats')};
+      return {info: trimInfo(j.streamingData, 'https://www.youtube.com'), why: 'yt:ok'};
     } finally { clearTimeout(tm); }
-  } catch (e) { return null; }
+  } catch (e) { return {info: null, why: 'yt:err ' + String((e && e.message) || e).slice(0, 40)}; }
 }
 async function main() {
   const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS);
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
-  console.log('pending jobs:', jobs.length);
+  const lines = ['jobs:' + jobs.length];
   for (const job of jobs) {
-    let info = await viaInvidious(job.vid); let src = 'invidious';
-    if (!info) { info = await viaInnerTube(job.vid); src = 'youtube'; }
-    if (!info) { console.log(job.vid, 'resolve failed'); try { await post(SITE + '/api/tube/import', {vid: job.vid, fail: 'resolve_failed'}, 30000); } catch (e) {} continue; }
+    const a = await viaInvidious(job.vid);
+    let info = a.info, src = 'inv', why = a.why;
+    if (!info) { const b = await viaInnerTube(job.vid); info = b.info; src = 'yt'; why = a.why + ' ' + b.why; }
+    if (!info) { lines.push(job.vid + ' no-resolve ' + why); try { await post(SITE + '/api/tube/import', {vid: job.vid, fail: 'resolve_failed'}, 30000); } catch (e) {} continue; }
     let res = null;
-    try { res = await post(SITE + '/api/tube/import', {vid: job.vid, info}, 240000); } catch (e) { console.log(job.vid, src, 'import error', String((e && e.message) || e)); continue; }
-    console.log(job.vid, src, res.status, (res.text || '').slice(0, 180));
+    try { res = await post(SITE + '/api/tube/import', {vid: job.vid, info}, 240000); } catch (e) { lines.push(job.vid + ' ' + src + ' import-err ' + String((e && e.message) || e).slice(0, 50)); continue; }
+    lines.push(job.vid + ' ' + src + ' ' + res.status + ' ' + String(res.text || '').slice(0, 110));
   }
+  await note(lines.join(' | '));
+  console.log(lines.join('\n'));
 }
 main().catch((e) => { console.error(e); process.exit(1); });
