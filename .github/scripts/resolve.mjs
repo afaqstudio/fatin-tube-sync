@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 
 const SITE = 'https://joaba-offline-tools-26766f.freebuff.site';
@@ -151,51 +150,58 @@ function pickFormats(info) {
   return {v, a};
 }
 
-async function downloadTo(url, file, capBytes, maxAttempts = 5) {
+function runCurl(args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile('curl', args, {timeout: timeoutMs, maxBuffer: 1024 * 1024}, (err, stdout, stderr) => {
+      resolve({ok: !err, code: err && err.code, stdout: String(stdout || ''), stderr: String(stderr || '')});
+    });
+  });
+}
+
+async function downloadTo(url, file, capBytes, maxAttempts = 3) {
   let lastWhy = '';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let out = null;
-    try {
-      const ctrl = new AbortController();
-      const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 600000);
+    try { fs.rmSync(file, {force: true}); } catch (e) {}
+    const args = [
+      '-L', '--fail', '--silent', '--show-error',
+      '--retry', '3', '--retry-delay', '4', '--retry-all-errors',
+      '--connect-timeout', '30', '--max-time', '600',
+      '-A', UA_WEB,
+      '-H', 'Accept: */*',
+      '-H', 'Accept-Language: en-US,en;q=0.9',
+      '-H', 'Referer: ' + INV_BASE + '/',
+      '-o', file,
+      '-w', '%{http_code} %{size_download}',
+      url
+    ];
+    const r = await runCurl(args, 610000);
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch (e) {}
+    if (r.ok && size >= 1000) {
+      if (size > capBytes) {
+        lastWhy = 'toobig_' + size;
+        try { fs.rmSync(file, {force: true}); } catch (e) {}
+        return {ok: false, size: 0, why: lastWhy};
+      }
       try {
-        const r = await fetch(url, {
-          headers: {'User-Agent': UA_WEB, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': INV_BASE + '/'},
-          signal: ctrl.signal,
-          redirect: 'follow'
-        });
-        if (!r.ok) {
-          lastWhy = 'st' + r.status;
-          try { if (r.body) await r.body.cancel(); } catch (e) {}
+        const fd = fs.openSync(file, 'r');
+        const head = Buffer.alloc(12);
+        fs.readSync(fd, head, 0, 12, 0);
+        fs.closeSync(fd);
+        if (head.slice(4, 8).toString('latin1') !== 'ftyp') {
+          lastWhy = 'bad_content';
+          try { fs.rmSync(file, {force: true}); } catch (e) {}
         } else {
-          const clen = Number(r.headers.get('content-length')) || 0;
-          if (clen && clen > capBytes) {
-            lastWhy = 'toobig_' + clen;
-            try { if (r.body) await r.body.cancel(); } catch (e) {}
-            return {ok: false, size: 0, why: lastWhy};
-          }
-          out = fs.createWriteStream(file);
-          let n = 0;
-          const stream = Readable.fromWeb(r.body);
-          await new Promise((res, rej) => {
-            stream.on('data', (ch) => { n += ch.length; if (n > capBytes) { try { stream.destroy(); } catch (e) {} rej(new Error('too_big')); } });
-            stream.on('error', rej);
-            out.on('error', rej);
-            out.on('finish', res);
-            stream.pipe(out);
-          });
-          if (n < 1000) {
-            lastWhy = 'empty';
-          } else {
-            return {ok: true, size: n, why: 'ok'};
-          }
+          return {ok: true, size, why: 'ok'};
         }
-      } finally { clearTimeout(tm); }
-    } catch (e) {
-      lastWhy = String((e && e.message) || e).slice(0, 60);
-      try { if (out) out.destroy(); } catch (e) {}
+      } catch (e) {
+        lastWhy = 'check_err';
+      }
+    } else {
+      lastWhy = (r.stderr || '').replace(/\s+/g, ' ').trim().slice(-80) || ('curl_' + (r.code || 'fail'));
+      if (r.stdout) lastWhy += ' [' + r.stdout.trim() + ']';
     }
-    if (attempt < maxAttempts) await sleep(3000 * attempt + Math.floor(Math.random() * 1500));
+    if (attempt < maxAttempts) await sleep(3000 * attempt);
   }
   return {ok: false, size: 0, why: lastWhy || 'dl_failed'};
 }
