@@ -21,9 +21,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Resolve video links in the cloud and send them to the site
+      - name: Install yt-dlp
+        run: python3 -m pip install -q -U yt-dlp
+      - name: Download videos in the cloud and upload them to the site
         env:
-          MAX_JOBS: '4'
+          MAX_JOBS: '2'
           TUBE_LOOP_MINUTES: '335'
         run: node .github/scripts/resolve.mjs
       - name: Hand over to the next run
