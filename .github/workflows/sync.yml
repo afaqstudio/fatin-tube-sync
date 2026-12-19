@@ -2,7 +2,7 @@ name: Fatin Tube Sync
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch: {}
   push:
     branches: [main]
@@ -10,11 +10,12 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,5 +23,11 @@ jobs:
           node-version: '20'
       - name: Resolve video links in the cloud and send them to the site
         env:
-          MAX_JOBS: '8'
+          MAX_JOBS: '4'
+          TUBE_LOOP_MINUTES: '335'
         run: node .github/scripts/resolve.mjs
+      - name: Hand over to the next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run sync.yml --ref main || true
