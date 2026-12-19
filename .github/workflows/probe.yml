@@ -8,48 +8,20 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
-      - name: Probe endpoints
+      - name: Cancel stale sync runs
         shell: bash
         run: |
-          set +e
-          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-          echo "runner ip: $(curl -sS -m 10 https://api.ipify.org)"
-          probe() {
-            label="$1"; shift
-            echo "--- $label"
-            code=$(curl -sS -L --compressed -m 30 -o /tmp/out -D /tmp/hdr -w '%{http_code} %{content_type} %{size_download}' "$@" 2>/tmp/err)
-            echo "http=$code"
-            if [ -s /tmp/err ]; then echo "err=$(head -c 160 /tmp/err)"; fi
-            head -c 120 /tmp/out | tr '\n' ' '; echo
-            grep -iE '^(content-range|content-length|location|server|cf-)' /tmp/hdr | head -n 8
-            return 0
-          }
-          vid=NPay8KkkfqI
-          probe "inv api Mozilla/5.0" -A 'Mozilla/5.0' "https://yt.chocolatemoo53.com/api/v1/videos/$vid"
-          probe "inv api full UA" -A "$UA" "https://yt.chocolatemoo53.com/api/v1/videos/$vid"
-          probe "companion v135 full UA local" -A "$UA" -H 'Range: bytes=0-2047' "https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=135&local=true"
-          probe "companion v140 full UA local" -A "$UA" -H 'Range: bytes=0-2047' "https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=140&local=true"
-          probe "companion v135 full UA nolocal" -A "$UA" -H 'Range: bytes=0-2047' "https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=135"
-          probe "companion v135 full UA local 16MB" -A "$UA" -H 'Range: bytes=0-16777215' "https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=135&local=true"
-          exit 0
-      - name: Install yt-dlp
-        run: python3 -m pip install -q -U yt-dlp
-      - name: Probe yt-dlp clients
-        shell: bash
-        run: |
-          set +e
-          for client in default android_vr tv ios web_embedded mweb; do
-            echo "--- yt-dlp client $client"
-            if [ "$client" = default ]; then
-              yt-dlp -F --no-warnings --no-playlist --socket-timeout 20 "https://www.youtube.com/watch?v=NPay8KkkfqI" 2>&1 | tail -n 18
-            else
-              yt-dlp --extractor-args "youtube:player_client=$client" -F --no-warnings --no-playlist --socket-timeout 20 "https://www.youtube.com/watch?v=NPay8KkkfqI" 2>&1 | tail -n 14
-            fi
+          set -e
+          for id in 50538040830 50538362530 50538981910; do
+            echo "Cancelling $id"
+            curl -sS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" || true
           done
-          exit 0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
