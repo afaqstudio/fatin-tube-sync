@@ -1,8 +1,17 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+
 const SITE = 'https://joaba-offline-tools-26766f.freebuff.site';
-const MAX_JOBS = Number(process.env.MAX_JOBS || 3);
-const LOOP_MIN = Number(process.env.TUBE_LOOP_MINUTES || 300);
+const MAX_JOBS = Number(process.env.MAX_JOBS || 2);
+const LOOP_MIN = Number(process.env.TUBE_LOOP_MINUTES || 330);
+const MAX_BYTES = 400 * 1024 * 1024;
+const PART = 40 * 1024 * 1024;
 const UA_IOS = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+const UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function post(url, body, ms) {
   const ctrl = new AbortController();
   const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, ms);
@@ -12,7 +21,8 @@ async function post(url, body, ms) {
     return {status: r.status, ok: r.ok, text: t};
   } finally { clearTimeout(tm); }
 }
-async function note(v) { try { await post(SITE + '/api/tube/note', {v: String(v).slice(0, 850)}, 15000); } catch (e) {} }
+async function note(v) { try { await post(SITE + '/api/tube/note', {v: String(v).slice(0, 900)}, 15000); } catch (e) {} }
+
 function trimInfo(j, base) {
   const fmts = ((j.adaptiveFormats || j.formats || []).filter((f) => f && typeof f.url === 'string' && /^https:\/\//i.test(f.url)))
     .map((f) => ({itag: f.itag, mimeType: f.mimeType || f.type || '', width: f.width || 0, height: f.height || 0, fps: f.fps || 0, bitrate: f.bitrate || 0, contentLength: f.contentLength || f.clen || 0, url: f.url}));
@@ -44,33 +54,144 @@ async function viaInnerTube(vid) {
     } finally { clearTimeout(tm); }
   } catch (e) { return {info: null, why: 'yt:err ' + String((e && e.message) || e).slice(0, 40)}; }
 }
-// Returns: 'done' when handled, 'transient' when rate limited (try again later), 'none' when idle.
+
+function pickFormats(info) {
+  const fmts = info.adaptiveFormats || [];
+  const size = (f) => Number(f.contentLength) || 0;
+  const vids = fmts.filter((f) => /video\/mp4/.test(f.mimeType) && f.url);
+  const small = vids.filter((f) => f.height > 0 && f.height <= 480).sort((a, b) => b.height - a.height || (b.fps || 0) - (a.fps || 0) || (/avc1/.test(b.mimeType) - /avc1/.test(a.mimeType)) || (b.bitrate || 0) - (a.bitrate || 0));
+  let v = small.find((f) => !size(f) || size(f) <= MAX_BYTES) || null;
+  if (!v) {
+    const any = vids.filter((f) => !size(f) || size(f) <= MAX_BYTES).sort((a, b) => (a.height || 9999) - (b.height || 9999) || (a.bitrate || 0) - (b.bitrate || 0));
+    v = any[0] || null;
+  }
+  const auds = fmts.filter((f) => /audio\/mp4/.test(f.mimeType) && f.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  let a = auds.find((f) => f.itag === 140) || auds.find((f) => f.itag === 139) || auds.find((f) => !size(f) || size(f) <= 60 * 1024 * 1024) || auds[auds.length - 1] || null;
+  if (a && size(a) > 80 * 1024 * 1024) a = auds[auds.length - 1] || null;
+  return {v, a};
+}
+
+async function downloadTo(url, file, capBytes) {
+  let lastWhy = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const ctrl = new AbortController();
+      const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 300000);
+      try {
+        const headers = {'User-Agent': UA_WEB, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9', 'Referer': 'https://www.youtube.com/', 'Origin': 'https://www.youtube.com'};
+        const r = await fetch(url, {headers, signal: ctrl.signal});
+        if (!r.ok) { lastWhy = 'st' + r.status; try { await r.arrayBuffer(); } catch (e) {} continue; }
+        const out = fs.createWriteStream(file);
+        let n = 0;
+        const stream = Readable.fromWeb(r.body);
+        await new Promise((res, rej) => {
+          stream.on('data', (ch) => { n += ch.length; if (n > capBytes) { try { stream.destroy(); } catch (e) {} rej(new Error('too_big')); } });
+          stream.on('error', rej);
+          out.on('error', rej);
+          out.on('finish', res);
+          stream.pipe(out);
+        });
+        if (n < 1000) { lastWhy = 'empty'; continue; }
+        return {ok: true, size: n, why: 'ok'};
+      } finally { clearTimeout(tm); }
+    } catch (e) { lastWhy = String((e && e.message) || e).slice(0, 40); }
+    await sleep(1500 * attempt);
+  }
+  return {ok: false, size: 0, why: lastWhy || 'dl_failed'};
+}
+
+async function uploadFile(vid, kind, file) {
+  try {
+    const size = fs.statSync(file).size;
+    const st = await post(SITE + '/api/tube/up/start', {vid, kind, size}, 30000);
+    const sj = JSON.parse(st.text || '{}');
+    if (!sj.ok || !sj.uploadId) return {ok: false, why: 'start ' + st.status + ' ' + String(st.text || '').slice(0, 60)};
+    const uploadId = sj.uploadId;
+    const parts = [];
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(PART);
+      let partNo = 0;
+      while (true) {
+        const n = fs.readSync(fd, buf, 0, PART, partNo * PART);
+        if (n <= 0) break;
+        partNo++;
+        let okPart = null;
+        for (let att = 1; att <= 3 && !okPart; att++) {
+          try {
+            const ctrl = new AbortController();
+            const tm = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 180000);
+            try {
+              const r = await fetch(SITE + '/api/tube/up/part?vid=' + vid + '&kind=' + kind + '&uploadId=' + encodeURIComponent(uploadId) + '&part=' + partNo, {method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: buf.subarray(0, n), signal: ctrl.signal});
+              const t = await r.text();
+              const pj = JSON.parse(t || '{}');
+              if (r.ok && pj.ok) okPart = pj;
+            } finally { clearTimeout(tm); }
+          } catch (e) { await sleep(1000 * att); }
+        }
+        if (!okPart) return {ok: false, why: 'part' + partNo};
+        parts.push({part: okPart.part, etag: okPart.etag});
+      }
+    } finally { try { fs.closeSync(fd); } catch (e) {} }
+    if (!parts.length) return {ok: false, why: 'empty'};
+    const fin = await post(SITE + '/api/tube/up/finish', {vid, kind, uploadId, parts}, 60000);
+    try { const fj = JSON.parse(fin.text || '{}'); if (fj.ok) return {ok: true, size: fj.size || size}; } catch (e) {}
+    return {ok: false, why: 'finish ' + fin.status};
+  } catch (e) { return {ok: false, why: 'up-err ' + String((e && e.message) || e).slice(0, 40)}; }
+}
+
+async function handleJob(job) {
+  const vid = job.vid;
+  const ir = await viaInvidious(vid);
+  let info = ir.info, src = 'inv', why = ir.why;
+  if (!info) { const b = await viaInnerTube(vid); info = b.info; src = 'yt'; why = ir.why + ' ' + b.why; }
+  if (!info) {
+    const t = /429|LOGIN_REQUIRED|inv:err|yt:err|inv:5\d\d|yt:5\d\d/.test(why);
+    if (t) { await note(vid + ' wait ' + why); return 'transient'; }
+    try { await post(SITE + '/api/tube/import', {vid, fail: 'resolve_failed'}, 30000); } catch (e) {}
+    await note(vid + ' no-resolve ' + why);
+    return 'done';
+  }
+  if (info.liveNow) { try { await post(SITE + '/api/tube/import', {vid, fail: 'live'}, 30000); } catch (e) {} await note(vid + ' live'); return 'done'; }
+  const picked = pickFormats(info);
+  const v = picked.v, au = picked.a;
+  if (!v || !au) { try { await post(SITE + '/api/tube/import', {vid, fail: 'noformats'}, 30000); } catch (e) {} await note(vid + ' noformats'); return 'done'; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-'));
+  const fv = path.join(dir, 'v.mp4'), fa = path.join(dir, 'a.m4a'), ft = path.join(dir, 't.jpg');
+  try {
+    const dv = await downloadTo(v.url, fv, MAX_BYTES);
+    if (!dv.ok) { await note(vid + ' ' + src + ' dlv ' + dv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + dv.why}, 30000); } catch (e) {} return 'done'; }
+    const da = await downloadTo(au.url, fa, 90 * 1024 * 1024);
+    if (!da.ok) { await note(vid + ' ' + src + ' dla ' + da.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + da.why}, 30000); } catch (e) {} return 'done'; }
+    let tOk = false;
+    try {
+      const tr = await fetch('https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg', {headers: {'User-Agent': UA_WEB}, signal: AbortSignal.timeout(15000)});
+      if (tr.ok) { fs.writeFileSync(ft, Buffer.from(await tr.arrayBuffer())); tOk = true; }
+    } catch (e) {}
+    const uv = await uploadFile(vid, 'v', fv);
+    if (!uv.ok) { await note(vid + ' upv ' + uv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'up_' + uv.why}, 30000); } catch (e) {} return 'done'; }
+    const ua = await uploadFile(vid, 'a', fa);
+    if (!ua.ok) { await note(vid + ' upa ' + ua.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'up_' + ua.why}, 30000); } catch (e) {} return 'done'; }
+    if (tOk) { try { await uploadFile(vid, 't', ft); } catch (e) {} }
+    const dn = await post(SITE + '/api/tube/done', {vid, title: info.title, duration: info.lengthSeconds, genre: info.genre}, 40000);
+    await note(vid + ' ' + src + ' ' + (v.height || '?') + 'p v' + Math.round(dv.size / 1048576) + 'MB a' + Math.round(da.size / 1048576) + 'MB done ' + dn.status + ' ' + String(dn.text || '').slice(0, 90));
+    return 'done';
+  } finally { try { fs.rmSync(dir, {recursive: true, force: true}); } catch (e) {} }
+}
+
 async function processBatch() {
   const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=2');
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
   if (!jobs.length) return 'none';
-  const lines = ['jobs:' + jobs.length];
   let transient = false;
   for (const job of jobs) {
-    const a = await viaInvidious(job.vid);
-    let info = a.info, src = 'inv', why = a.why;
-    if (!info) { const b = await viaInnerTube(job.vid); info = b.info; src = 'yt'; why = a.why + ' ' + b.why; }
-    if (!info) {
-      const t = /429|LOGIN_REQUIRED|inv:err|yt:err|inv:5\d\d|yt:5\d\d/.test(why);
-      if (t) { lines.push(job.vid + ' wait ' + why); transient = true; continue; }
-      lines.push(job.vid + ' no-resolve ' + why);
-      try { await post(SITE + '/api/tube/import', {vid: job.vid, fail: 'resolve_failed'}, 30000); } catch (e) {}
-      continue;
-    }
-    let res = null;
-    try { res = await post(SITE + '/api/tube/import', {vid: job.vid, info}, 200000); } catch (e) { lines.push(job.vid + ' ' + src + ' import-err ' + String((e && e.message) || e).slice(0, 50)); continue; }
-    lines.push(job.vid + ' ' + src + ' ' + res.status + ' ' + String(res.text || '').slice(0, 110));
-    if (/Too many subrequests/.test(res.text || '')) await sleep(4000);
-    else await sleep(2500);
+    try {
+      const st = await handleJob(job);
+      if (st === 'transient') transient = true;
+    } catch (e) { console.log('job error', job.vid, String((e && e.message) || e)); }
+    await sleep(2000);
   }
-  await note(lines.join(' | '));
-  console.log(lines.join('\n'));
   return transient ? 'transient' : 'done';
 }
 async function main() {
@@ -78,8 +199,8 @@ async function main() {
   while (Date.now() < end) {
     let st = 'none';
     try { st = await processBatch(); } catch (e) { console.log('batch error', String((e && e.message) || e)); }
-    if (st === 'transient') await sleep(90000);
-    else if (st === 'none') await sleep(30000);
+    if (st === 'transient') await sleep(45000);
+    else if (st === 'none') await sleep(20000);
   }
 }
 main().catch((e) => { console.error(e); process.exit(1); });
