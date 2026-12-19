@@ -191,12 +191,14 @@ async function handleJob(job) {
   const picked = pickFormats(info);
   const v = picked.v, au = picked.a;
   if (!v || !au) { try { await post(SITE + '/api/tube/import', {vid, fail: 'noformats'}, 30000); } catch (e) {} await note(vid + ' noformats ' + src); return 'done'; }
+  // Download through the Invidious companion proxy: it serves the file from its own network.
+  const dlUrl = (f) => /^\d+$/.test(String(f.itag || '')) ? ('https://yt.chocolatemoo53.com/latest_version?id=' + vid + '&itag=' + f.itag + '&local=true') : f.url;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-'));
   const fv = path.join(dir, 'v.mp4'), fa = path.join(dir, 'a.m4a'), ft = path.join(dir, 't.jpg');
   try {
-    const dv = await downloadTo(v.url, fv, MAX_BYTES);
+    const dv = await downloadTo(dlUrl(v), fv, MAX_BYTES);
     if (!dv.ok) { await note(vid + ' ' + src + ' dlv ' + dv.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + dv.why}, 30000); } catch (e) {} return dv.why === 'st403' ? 'transient' : 'done'; }
-    const da = await downloadTo(au.url, fa, 95 * 1024 * 1024);
+    const da = await downloadTo(dlUrl(au), fa, 95 * 1024 * 1024);
     if (!da.ok) { await note(vid + ' ' + src + ' dla ' + da.why); try { await post(SITE + '/api/tube/import', {vid, fail: 'dl_' + da.why}, 30000); } catch (e) {} return da.why === 'st403' ? 'transient' : 'done'; }
     let tOk = false;
     try {
@@ -215,7 +217,7 @@ async function handleJob(job) {
 }
 
 async function processBatch() {
-  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=4');
+  const pr = await fetch(SITE + '/api/tube/pending?limit=' + MAX_JOBS + '&v=5');
   const pd = await pr.json();
   const jobs = (pd && pd.jobs) || [];
   if (!jobs.length) return 'none';
