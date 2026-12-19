@@ -21,4 +21,6 @@ jobs:
         with:
           node-version: '20'
       - name: Resolve video links in the cloud and send them to the site
+        env:
+          MAX_JOBS: '8'
         run: node .github/scripts/resolve.mjs
