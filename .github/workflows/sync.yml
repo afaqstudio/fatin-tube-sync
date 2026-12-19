@@ -2,11 +2,11 @@ name: Fatin Tube Sync
 
 on:
   schedule:
-    - cron: '4,19,34,49 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch: {}
   push:
     branches: [main]
-    paths: ['.github/workflows/sync.yml']
+    paths: ['.github/workflows/sync.yml', '.github/scripts/resolve.mjs']
 
 permissions:
   contents: read
@@ -14,8 +14,11 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
-      - name: Ping Fatin Tube sync endpoint
-        run: |
-          curl -sS -m 90 -o /dev/null -w 'sync status: %{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' https://joaba-offline-tools-26766f.freebuff.site/api/tube/sync
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Resolve video links in the cloud and send them to the site
+        run: node .github/scripts/resolve.mjs
