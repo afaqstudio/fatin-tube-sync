@@ -1,12 +1,7 @@
 name: Fatin Tube Sync
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch: {}
-  push:
-    branches: [main]
-    paths: ['.github/workflows/sync.yml', '.github/scripts/resolve.mjs']
 
 permissions:
   contents: read
@@ -14,22 +9,7 @@ permissions:
 
 jobs:
   sync:
+    if: false
     runs-on: ubuntu-latest
-    timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - name: Install yt-dlp
-        run: python3 -m pip install -q -U yt-dlp
-      - name: Download videos in the cloud and upload them to the site
-        env:
-          MAX_JOBS: '2'
-          TUBE_LOOP_MINUTES: '335'
-        run: node .github/scripts/resolve.mjs
-      - name: Hand over to the next run
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run sync.yml --ref main || true
+      - run: echo "Paused until site storage is freed"
