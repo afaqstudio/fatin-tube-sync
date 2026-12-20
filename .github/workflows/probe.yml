@@ -19,7 +19,9 @@ jobs:
         shell: bash
         run: |
           set -e
-          for id in 50538040830 50538362530 50538981910; do
+          curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=100" -o /tmp/runs.json
+          ids=$(python3 -c "import json; d=json.load(open('/tmp/runs.json')); print(' '.join(str(r['id']) for r in d.get('workflow_runs',[]) if r.get('path')=='.github/workflows/sync.yml'))")
+          for id in $ids; do
             echo "Cancelling $id"
             curl -sS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" || true
           done
